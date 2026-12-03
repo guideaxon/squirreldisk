@@ -406,6 +406,8 @@ pub enum Icon {
     Play,
     /// Chevron pointing down.
     Expand,
+    /// Chevron pointing up.
+    Collapse,
 }
 
 pub fn draw_icon(p: &Painter, icon: Icon, r: Rect, c: Color32) {
@@ -548,6 +550,9 @@ pub fn draw_icon(p: &Painter, icon: Icon, r: Rect, c: Color32) {
         }
         Icon::Expand => {
             p.line(vec![at(-0.55, -0.25), at(0.0, 0.3), at(0.55, -0.25)], st);
+        }
+        Icon::Collapse => {
+            p.line(vec![at(-0.55, 0.25), at(0.0, -0.3), at(0.55, 0.25)], st);
         }
         Icon::Acorn => acorn(p, ctr, s, c, None),
     }

@@ -399,6 +399,38 @@ impl DupesUi {
         out
     }
 
+    /// Whether any group of the list is open.
+    fn any_expanded(&mut self) -> bool {
+        self.order().into_iter().any(|gi| self.expanded.contains(&self.groups[gi].id))
+    }
+
+    /// "Expand all results" / "Collapse all results".
+    fn set_all_expanded(&mut self, open: bool) {
+        if open {
+            let ids: Vec<u32> = self.order().into_iter().map(|gi| self.groups[gi].id).collect();
+            self.expanded.extend(ids);
+        } else {
+            self.expanded.clear();
+        }
+        self.scroll = 0.0;
+    }
+
+    /// Closes every group but the ones that would lose all their copies, and
+    /// brings the first of those into view.
+    fn show_unsafe(&mut self) {
+        self.filter = Filter::All;
+        self.search.clear();
+        let hit: Vec<u32> = self.order().into_iter().map(|gi| &self.groups[gi]).filter(|g| g.none_kept()).map(|g| g.id).collect();
+        self.expanded = hit.iter().copied().collect();
+        self.scroll = 0.0;
+        if let Some(&id) = hit.first() {
+            if let Some(gi) = self.group_by_id(id) {
+                self.selected = Some((id, self.groups[gi].keeper));
+                self.reveal = true;
+            }
+        }
+    }
+
     fn is_selected(&self, l: &Line) -> bool {
         let g = &self.groups[l.group];
         match (self.selected, l.copy) {
@@ -1534,7 +1566,7 @@ impl App {
                 self.sfx(Sfx::BlipDown);
             }
         }
-        let ready = n > 0 && unsafe_groups == 0 && !d.is_scanning() && d.removing.is_none();
+        let ready = n > 0 && !d.is_scanning() && d.removing.is_none();
         // split button: the Trash, and a menu with "Delete permanently"
         let main = Rect::from_min_max(trash.min, Pos2::new(trash.right() - 31.0, trash.bottom()));
         let more = Rect::from_min_max(Pos2::new(trash.right() - 30.0, trash.top()), trash.max);
@@ -1588,7 +1620,9 @@ impl App {
             }
         }
         if let Some(permanent) = open {
-            if d.is_mock() {
+            if unsafe_groups > 0 {
+                self.open_modal(Modal::DupesUnsafe { permanent });
+            } else if d.is_mock() {
                 self.toasts.push(trf("Preview only: {n} copies ({size}) would go to the Trash", &[("n", &fmt_count(n as u64)), ("size", &fmt_size(bytes))]), theme.accent);
             } else {
                 self.open_modal(Modal::DupesConfirm { ack: false, permanent });
@@ -1672,6 +1706,33 @@ fn dupes_toolbar(ui: &mut Ui, r: Rect, d: &mut DupesUi, theme: &Theme) {
     };
     let lw = p.layout_no_wrap(label.to_string(), bold(12.5), Color32::WHITE).size().x;
     let sr = Rect::from_min_size(Pos2::new(r.right() - lw - 40.0, r.top()), Vec2::new(lw + 40.0, r.height()));
+    // open or close every group at once
+    {
+        let open_all = !d.any_expanded();
+        let label = if open_all { tr("Expand all results") } else { tr("Collapse all results") };
+        let tip = if open_all { tr("Open every group to see all of its copies") } else { tr("Close every group so only the file names show") };
+        let right = if sr.left() > seg_rect.right() + 8.0 { sr.left() - 8.0 } else { r.right() };
+        let lw = p.layout_no_wrap(label.to_string(), bold(12.5), Color32::WHITE).size().x;
+        let bw = if right - seg_rect.right() - 12.0 >= lw + 44.0 { lw + 44.0 } else { 32.0 };
+        let br = Rect::from_min_size(Pos2::new(right - bw, r.top()), Vec2::new(bw, r.height()));
+        if br.left() > seg_rect.right() + 8.0 {
+            let bid = Id::new("dupes-toggle-all");
+            let resp = ui.interact(br, bid, Sense::click()).on_hover_text(format!("{label}: {tip}"));
+            let h = ui.ctx().animate_bool_with_time(bid, resp.hovered(), 0.1);
+            p.rect_filled(br, cr(8.0), with_alpha(theme.surface_hi, 0.8 * h));
+            let c = lerp_color(theme.text_dim, theme.text, h);
+            widgets::draw_icon(&p, if open_all { Icon::Expand } else { Icon::Collapse }, Rect::from_center_size(Pos2::new(br.left() + 16.0, br.center().y), Vec2::splat(12.0)), c);
+            if bw > 32.0 {
+                p.text(Pos2::new(br.left() + 32.0, br.center().y), Align2::LEFT_CENTER, label, bold(12.5), c);
+            }
+            if resp.hovered() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            if resp.clicked() {
+                d.set_all_expanded(open_all);
+            }
+        }
+    }
     if sr.left() > seg_rect.right() + 8.0 {
         let sid = Id::new("dupes-sort");
         let resp = ui.interact(sr, sid, Sense::click());
@@ -2555,6 +2616,69 @@ impl App {
         if close || bd { None } else { Some(Modal::DupesConfirm { ack, permanent }) }
     }
 
+    /// Warns that some group has every copy selected (no original left).
+    pub(super) fn dupes_unsafe_modal(&mut self, ctx: &egui::Context, permanent: bool) -> Option<Modal> {
+        let theme = self.theme.clone();
+        let d = self.dupes.as_ref()?;
+        let names: Vec<String> = d.found().filter(|g| g.none_kept()).map(|g| g.name.clone()).collect();
+        if names.is_empty() {
+            return None; // nothing left to warn about
+        }
+        let removable: usize = d.removal().iter().map(|b| b.remove.len()).sum();
+        let mock = d.is_mock();
+        let (mut yes, mut no, mut show) = (false, false, false);
+        let h = 300.0 + (names.len().min(3) + (names.len() > 3) as usize) as f32 * 22.0;
+        let bd = super::modals::modal_frame(ctx, self.modal_opened, Vec2::new(600.0, h), &theme, |ui, card| {
+            super::modals::title(ui, card, tr("Some files would lose every copy"), Some(&if names.len() == 1 { tr("1 group has all of its copies selected").to_string() } else { trf("{n} groups have all of their copies selected", &[("n", &names.len())]) }), &theme);
+            no |= super::modals::close_button(ui, card, &theme);
+            let x0 = card.left() + 28.0;
+            let w = card.width() - 56.0;
+            let mut y = card.top() + 96.0;
+            let p = ui.painter().clone();
+            for n in names.iter().take(3) {
+                widgets::draw_icon(&p, Icon::Warning, Rect::from_center_size(Pos2::new(x0 + 8.0, y + 10.0), Vec2::splat(14.0)), theme.danger);
+                p.text(Pos2::new(x0 + 26.0, y + 10.0), Align2::LEFT_CENTER, widgets::truncate(&p, n, &bold(13.0), w - 26.0), bold(13.0), theme.text);
+                y += 22.0;
+            }
+            if names.len() > 3 {
+                p.text(Pos2::new(x0 + 26.0, y + 10.0), Align2::LEFT_CENTER, trf("+{n} more", &[("n", &(names.len() - 3))]), font(12.5), theme.text_dim);
+                y += 22.0;
+            }
+            y += 12.0;
+            let note = if removable > 0 {
+                trf("With every copy selected there would be no master version left. Those groups are skipped and nothing in them is removed. Continue with the other {n} copies?", &[("n", &fmt_count(removable as u64))])
+            } else {
+                tr("With every copy selected there would be no master version left, so nothing would be removed. Change the selection first.").to_string()
+            };
+            super::modals::wrapped(ui, Pos2::new(x0, y), w, &note, font(12.5), theme.text_dim);
+            let by = card.bottom() - 60.0;
+            let yes_r = Rect::from_min_size(Pos2::new(card.right() - 28.0 - 90.0, by), Vec2::new(90.0, 36.0));
+            let no_r = Rect::from_min_size(Pos2::new(yes_r.left() - 10.0 - 90.0, by), Vec2::new(90.0, 36.0));
+            let show_r = Rect::from_min_size(Pos2::new(no_r.left() - 10.0 - 200.0, by), Vec2::new(200.0, 36.0));
+            let yes_tip = if removable > 0 { tr("Go on to the confirmation. Groups with every copy selected are left untouched.") } else { tr("Not available: no group has a copy that could be removed") };
+            yes |= widgets::button_ex(ui, yes_r, Id::new("dupes-unsafe-yes"), tr("Yes"), None, BtnStyle::Danger, &theme, removable > 0).on_hover_text(yes_tip).clicked();
+            no |= widgets::button(ui, no_r, Id::new("dupes-unsafe-no"), tr("No"), None, BtnStyle::Ghost, &theme).on_hover_text(tr("Close this alert and change nothing")).clicked();
+            show |= widgets::button(ui, show_r, Id::new("dupes-unsafe-show"), tr("Show impacted group"), Some(Icon::Eye), BtnStyle::Ghost, &theme)
+                .on_hover_text(tr("Close every group and open only the ones with all copies selected, so you can fix them"))
+                .clicked();
+        });
+        if show {
+            if let Some(d) = self.dupes.as_mut() {
+                d.show_unsafe();
+            }
+            return None;
+        }
+        if yes {
+            if mock {
+                self.toasts.push(tr("Preview only: nothing is removed").into(), theme.accent);
+                return None;
+            }
+            self.modal_opened = Instant::now();
+            return Some(Modal::DupesConfirm { ack: false, permanent });
+        }
+        if no || bd { None } else { Some(Modal::DupesUnsafe { permanent }) }
+    }
+
     pub(super) fn dupes_removing_modal(&mut self, ctx: &egui::Context, mut finished_at: Option<Instant>) -> Option<Modal> {
         let theme = self.theme.clone();
         let job = self.dupes.as_ref().and_then(|d| d.removing.clone())?;
@@ -2643,6 +2767,32 @@ mod tests {
         assert_eq!(path_key("F:\\a\\x.jpg"), path_key("F:\\a\\x.jpg"));
         // never the same as a group's id
         assert!(path_key("x") > u32::MAX as u64);
+    }
+
+    #[test]
+    fn expand_collapse_and_show_unsafe() {
+        let mut d = DupesUi::new();
+        d.add_place(place_for(&Target::Folder("/p/A".into())));
+        d.add_place(place_for(&Target::Folder("/p/B".into())));
+        let f = |place, path: &str| FoundFile { place, path: path.into(), mtime: 10, shares_data: false };
+        d.merge(vec![(0, vec![
+            FoundGroup { key: 1, size: 10, digest: "ab".into(), files: vec![f(0, "/p/A/x.jpg"), f(1, "/p/B/x.jpg")] },
+            FoundGroup { key: 2, size: 7, digest: "cd".into(), files: vec![f(0, "/p/A/y.jpg"), f(1, "/p/B/y.jpg")] },
+        ])]);
+        assert!(!d.any_expanded());
+        d.set_all_expanded(true);
+        assert!(d.any_expanded() && d.expanded.len() == 2);
+        d.set_all_expanded(false);
+        assert!(!d.any_expanded());
+        // select every copy of the 7-byte group by hand
+        let gi = d.groups.iter().position(|g| g.size == 7).unwrap();
+        d.groups[gi].copies.iter_mut().for_each(|c| c.marked = true);
+        d.touch();
+        d.set_all_expanded(true);
+        d.show_unsafe();
+        assert_eq!(d.expanded.len(), 1);
+        assert!(d.expanded.contains(&d.groups[gi].id));
+        assert_eq!(d.selected.map(|s| s.0), Some(d.groups[gi].id));
     }
 
     #[test]

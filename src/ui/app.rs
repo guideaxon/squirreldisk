@@ -269,6 +269,9 @@ pub enum Modal {
     Update { scroll: f32, content_h: f32 },
     /// Duplicates: confirm removing the selected copies, then follow it.
     DupesConfirm { ack: bool, permanent: bool },
+    /// Duplicates: some group has every copy selected, so no original would
+    /// be left. Asks before going on.
+    DupesUnsafe { permanent: bool },
     DupesRemoving { finished_at: Option<Instant> },
 }
 
