@@ -218,14 +218,16 @@ pub fn apply_rules(g: &mut Group, rules: &[Rule], prefer: Prefer) {
 
 /// Glob match on a whole path, ignoring case: `**` crosses folders, `*` and
 /// `?` stay within one. A pattern without wildcards matches the folder it
-/// names and everything inside it.
+/// names and everything inside it. `\` and `/` are the same separator, so a
+/// Windows path (`F:\Photos`) works as typed.
 pub fn glob_match(pattern: &str, path: &str) -> bool {
-    let pattern = pattern.trim().trim_end_matches('/');
+    let pattern = pattern.trim().replace('\\', "/");
+    let pattern = pattern.trim_end_matches('/');
     if pattern.is_empty() {
         return false;
     }
     let p: Vec<char> = pattern.to_lowercase().chars().collect();
-    let s: Vec<char> = path.to_lowercase().chars().collect();
+    let s: Vec<char> = path.replace('\\', "/").to_lowercase().chars().collect();
     if !p.iter().any(|c| matches!(c, '*' | '?')) {
         return s.starts_with(&p) && (s.len() == p.len() || s[p.len()] == '/');
     }
@@ -416,6 +418,21 @@ mod tests {
         assert!(glob_match("**/*.heic", "img.heic"));
         assert!(glob_match("/a/?/c", "/a/b/c"));
         assert!(!glob_match("", "/a"));
+    }
+
+    #[test]
+    fn globs_on_windows_paths() {
+        let p = r"F:\RP_Bak_Photos_Videos\Photos\2024\a.jpg";
+        assert!(glob_match(r"F:\RP_Bak_Photos_Videos\Photos", p));
+        assert!(glob_match(r"F:\RP_Bak_Photos_Videos\Photos\", p));
+        assert!(glob_match(r"f:/rp_bak_photos_videos/photos", p));
+        assert!(glob_match(r"F:\RP_Bak_Photos_Videos\Photos\**", p));
+        assert!(glob_match(r"**\Photos\**", p));
+        assert!(glob_match("**/Photos/**", p));
+        assert!(glob_match(r"**\*.jpg", p));
+        assert!(!glob_match(r"F:\RP_Bak_Photos_Videos\Photo", p));
+        assert!(!glob_match(r"F:\RP_Bak_Photos_Videos\Photos", r"F:\RP_Bak_Photos_Videos\Photos2\a.jpg"));
+        assert!(!glob_match(r"F:\Other", p));
     }
 
     fn group(paths: &[(&str, (u16, u8, u8))]) -> Group {

@@ -90,6 +90,12 @@ pub struct DupesUi {
     pub add_menu: Option<Pos2>,
     /// The menu of the remove button is open.
     pub trash_menu: bool,
+    /// Right-click menu of a copy: where it opened, the copy's path, whether
+    /// it can be shown in the file manager, and when it opened.
+    copy_menu: Option<(Pos2, String, bool, Instant)>,
+    /// Scroll of the preview panel's column of copies, and the group it is for.
+    panel_scroll: f32,
+    panel_gid: Option<u32>,
     /// When each group showed up in the list (for its entrance).
     appeared: HashMap<u32, f64>,
     thumbs: Thumbs,
@@ -150,6 +156,9 @@ impl DupesUi {
             draft_focus: false,
             add_menu: None,
             trash_menu: false,
+            copy_menu: None,
+            panel_scroll: 0.0,
+            panel_gid: None,
             appeared: HashMap::new(),
             thumbs: Thumbs::default(),
             meta: Default::default(),
@@ -494,12 +503,30 @@ impl DupesUi {
         }
         if self.is_mock() {
             let seed = g.seed;
-            let t = self.thumbs.tex.entry(seed).or_insert_with(|| Some((ctx.load_texture(format!("dupe-{seed}"), fake_photo(seed, 400, 300), egui::TextureOptions::LINEAR), 4.0 / 3.0)));
+            let t = self.thumbs.tex.entry(seed as u64).or_insert_with(|| Some((ctx.load_texture(format!("dupe-{seed}"), fake_photo(seed, 400, 300), egui::TextureOptions::LINEAR), 4.0 / 3.0)));
             return t.as_ref().map(|(t, a)| (t.id(), *a));
         }
         // the preview of a copy on this computer
         let local = g.copies.iter().find(|c| matches!(self.places.get(c.place).and_then(|p| p.spec.as_ref()), Some(Spec::Local(_))))?;
-        self.thumbs.get(ctx, g.id, &local.path)
+        self.thumbs.get(ctx, g.id as u64, &local.path)
+    }
+
+    /// Preview of one particular copy of the group (None: none yet, or none
+    /// possible, e.g. a copy on a server).
+    fn copy_thumb(&mut self, ctx: &egui::Context, gi: usize, ci: usize) -> Option<(egui::TextureId, f32)> {
+        let g = &self.groups[gi];
+        if !g.media.is_visual() {
+            return None;
+        }
+        if self.is_mock() {
+            return self.thumb(ctx, gi);
+        }
+        let c = g.copies.get(ci)?;
+        if !matches!(self.places.get(c.place).and_then(|p| p.spec.as_ref()), Some(Spec::Local(_))) {
+            return None;
+        }
+        let path = c.path.clone();
+        self.thumbs.get(ctx, path_key(&path), &path)
     }
 
     /// Asks Spotlight about the selected photo or video.
@@ -593,31 +620,41 @@ fn read_meta(path: &str) -> Option<Meta> {
     })
 }
 
-/// Previews of files on this computer, made by Quick Look in the
-/// background (it reads HEIC, RAW and videos alike).
+/// Previews of files on this computer, made in the background by Quick Look
+/// on macOS and by Explorer's thumbnails on Windows (both read HEIC, RAW and
+/// videos when the system can).
 #[derive(Default)]
 struct Thumbs {
-    /// Keyed by group id (or seed for made-up ones); None: no preview.
-    tex: HashMap<u32, Option<(egui::TextureHandle, f32)>>,
-    asked: HashSet<u32>,
+    /// Keyed by group id (or seed for made-up ones), or by `path_key` for one
+    /// copy; None: no preview.
+    tex: HashMap<u64, Option<(egui::TextureHandle, f32)>>,
+    asked: HashSet<u64>,
     shared: Arc<ThumbQueue>,
     started: bool,
 }
 
 #[derive(Default)]
 struct ThumbQueue {
-    todo: Mutex<Vec<(u32, String)>>,
+    todo: Mutex<Vec<(u64, String)>>,
     cv: Condvar,
-    done: Mutex<Vec<(u32, Option<egui::ColorImage>)>>,
+    done: Mutex<Vec<(u64, Option<egui::ColorImage>)>>,
     ctx: Mutex<Option<egui::Context>>,
 }
 
+/// Cache key of one copy's preview (the top bit keeps it apart from group ids).
+fn path_key(path: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    path.hash(&mut h);
+    h.finish() | (1 << 63)
+}
+
 impl Thumbs {
-    fn get(&mut self, ctx: &egui::Context, id: u32, path: &str) -> Option<(egui::TextureId, f32)> {
+    fn get(&mut self, ctx: &egui::Context, id: u64, path: &str) -> Option<(egui::TextureId, f32)> {
         if let Some(t) = self.tex.get(&id) {
             return t.as_ref().map(|(t, a)| (t.id(), *a));
         }
-        if !cfg!(target_os = "macos") || !self.asked.insert(id) {
+        if !cfg!(any(target_os = "macos", windows)) || !self.asked.insert(id) {
             return None;
         }
         if !self.started {
@@ -665,7 +702,7 @@ fn thumb_worker(q: Arc<ThumbQueue>) {
                 todo = q.cv.wait(todo).unwrap();
             }
         };
-        let img = quicklook(&path, id);
+        let img = make_thumb(&path, id);
         q.done.lock().unwrap().push((id, img));
         if let Some(ctx) = q.ctx.lock().unwrap().as_ref() {
             ctx.request_repaint();
@@ -673,7 +710,71 @@ fn thumb_worker(q: Arc<ThumbQueue>) {
     }
 }
 
-fn quicklook(path: &str, id: u32) -> Option<egui::ColorImage> {
+#[cfg(windows)]
+fn make_thumb(path: &str, _id: u64) -> Option<egui::ColorImage> {
+    shell_thumb(path, 480)
+}
+
+#[cfg(not(windows))]
+fn make_thumb(path: &str, id: u64) -> Option<egui::ColorImage> {
+    quicklook(path, id)
+}
+
+/// What Explorer shows for the file, fitted in `side` pixels: None when it
+/// has no thumbnail of its own (a generic icon would not tell copies apart).
+#[cfg(windows)]
+fn shell_thumb(path: &str, side: i32) -> Option<egui::ColorImage> {
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::SIZE;
+    use windows::Win32::Graphics::Gdi::{DeleteObject, GetDC, GetDIBits, GetObjectW, ReleaseDC, BITMAP, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS};
+    use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+    use windows::Win32::UI::Shell::{IShellItemImageFactory, SHCreateItemFromParsingName, SIIGBF_BIGGERSIZEOK, SIIGBF_THUMBNAILONLY};
+    unsafe {
+        // every worker thread needs COM (a repeat call is harmless)
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let wide: Vec<u16> = path.replace('/', "\\").encode_utf16().chain(std::iter::once(0)).collect();
+        let factory: IShellItemImageFactory = SHCreateItemFromParsingName(PCWSTR(wide.as_ptr()), None).ok()?;
+        let bmp = factory.GetImage(SIZE { cx: side, cy: side }, SIIGBF_THUMBNAILONLY | SIIGBF_BIGGERSIZEOK).ok()?;
+        let mut info = BITMAP::default();
+        if GetObjectW(bmp.into(), std::mem::size_of::<BITMAP>() as i32, Some(&mut info as *mut BITMAP as *mut _)) == 0 {
+            let _ = DeleteObject(bmp.into());
+            return None;
+        }
+        let (w, h) = (info.bmWidth.max(0) as usize, info.bmHeight.max(0) as usize);
+        let mut px = vec![0u8; w * h * 4];
+        let mut bi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w as i32,
+                biHeight: -(h as i32), // top-down
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let dc = GetDC(None);
+        let rows = if w > 0 && h > 0 { GetDIBits(dc, bmp, 0, h as u32, Some(px.as_mut_ptr() as *mut _), &mut bi, DIB_RGB_COLORS) } else { 0 };
+        ReleaseDC(None, dc);
+        let _ = DeleteObject(bmp.into());
+        if rows == 0 {
+            return None;
+        }
+        // BGRA → RGBA; a bitmap with no alpha at all comes with zeros there
+        let no_alpha = px.chunks_exact(4).all(|p| p[3] == 0);
+        for p in px.chunks_exact_mut(4) {
+            p.swap(0, 2);
+            if no_alpha {
+                p[3] = 255;
+            }
+        }
+        Some(egui::ColorImage::from_rgba_premultiplied([w, h], &px))
+    }
+}
+
+#[cfg(not(windows))]
+fn quicklook(path: &str, id: u64) -> Option<egui::ColorImage> {
     let dir = std::env::temp_dir().join(format!("squirreldisk-thumbs-{}", std::process::id())).join(id.to_string());
     std::fs::create_dir_all(&dir).ok()?;
     let status = std::process::Command::new("qlmanage")
@@ -705,6 +806,7 @@ impl App {
     /// Esc on the duplicates screen: closes what is open on it first.
     pub fn dupes_escape(&mut self) {
         match self.dupes.as_mut() {
+            Some(d) if d.copy_menu.is_some() => d.copy_menu = None,
             Some(d) if d.add_menu.is_some() => d.add_menu = None,
             Some(d) if d.trash_menu => d.trash_menu = false,
             Some(d) if d.rule_draft.is_some() => d.rule_draft = None,
@@ -760,6 +862,7 @@ impl App {
         self.dupes_actions(ui, actions, &mut d);
         dupes_preview(ui, panel, &mut d, &theme);
         self.dupes_add_menu(ui, &mut d);
+        self.dupes_copy_menu(ui, &mut d);
         self.dupes = Some(d);
     }
 
@@ -1069,6 +1172,63 @@ impl App {
         }
     }
 
+    /// Right-click menu of a copy: open its folder, copy its path.
+    fn dupes_copy_menu(&mut self, ui: &mut Ui, d: &mut DupesUi) {
+        let Some((pos, path, local, opened)) = d.copy_menu.clone() else { return };
+        let theme = self.theme.clone();
+        let mut items: Vec<(&str, Icon, u8)> = Vec::new();
+        if local {
+            items.push((tr("Open containing folder"), Icon::Folder, 0));
+        }
+        items.push((tr("Copy file path"), Icon::File, 1));
+        let w = 230.0;
+        let h = items.len() as f32 * 34.0 + 12.0;
+        let screen = ui.ctx().content_rect();
+        let origin = Pos2::new(pos.x.min(screen.right() - w - 8.0), pos.y.min(screen.bottom() - h - 8.0));
+        let appear = (opened.elapsed().as_secs_f32() / 0.12).min(1.0);
+        let mut chosen = None;
+        let mut menu_rect = Rect::NOTHING;
+        egui::Area::new(Id::new("dupes-copy-menu")).order(egui::Order::Foreground).fixed_pos(origin).show(ui.ctx(), |ui| {
+            let (rect, _) = ui.allocate_exact_size(Vec2::new(w, h), Sense::click());
+            menu_rect = rect;
+            let p = ui.painter();
+            widgets::shadow(p, rect, 12.0, appear, &theme);
+            p.rect_filled(rect, cr(12.0), with_alpha(theme.surface_hi, appear));
+            p.rect_stroke(rect, cr(12.0), Stroke::new(1.0, with_alpha(theme.stroke, appear)), egui::StrokeKind::Inside);
+            for (k, (label, icon, act)) in items.iter().enumerate() {
+                let rr = Rect::from_min_size(rect.left_top() + Vec2::new(6.0, 6.0 + k as f32 * 34.0), Vec2::new(w - 12.0, 32.0));
+                let id = Id::new(("dupes-copy-item", k));
+                let r = ui.interact(rr, id, Sense::click());
+                let hh = ui.ctx().animate_bool_with_time(id, r.hovered(), 0.08);
+                let p = ui.painter();
+                p.rect_filled(rr, cr(8.0), with_alpha(theme.accent, 0.85 * hh));
+                widgets::draw_icon(p, *icon, Rect::from_center_size(Pos2::new(rr.left() + 18.0, rr.center().y), Vec2::splat(14.0)), lerp_color(theme.text_dim, Color32::WHITE, hh));
+                p.text(Pos2::new(rr.left() + 36.0, rr.center().y), Align2::LEFT_CENTER, *label, font(13.0), lerp_color(theme.text, Color32::WHITE, hh));
+                if r.hovered() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
+                if r.clicked() {
+                    chosen = Some(*act);
+                }
+            }
+        });
+        if let Some(a) = chosen {
+            d.copy_menu = None;
+            match a {
+                0 => super::app::os_open(&path, true),
+                _ => {
+                    ui.ctx().copy_text(path);
+                    self.toasts.push(tr("Path copied").into(), theme.accent);
+                }
+            }
+            return;
+        }
+        // a press anywhere else (a fresh right-click included) closes it
+        if opened.elapsed().as_millis() > 150 && ui.input(|i| i.pointer.any_pressed()) && ui.input(|i| i.pointer.interact_pos()).is_some_and(|p| !menu_rect.contains(p)) {
+            d.copy_menu = None;
+        }
+    }
+
     fn dupes_list(&mut self, ui: &mut Ui, list: Rect, d: &mut DupesUi) {
         let theme = self.theme.clone();
         let ctx = ui.ctx().clone();
@@ -1143,6 +1303,7 @@ impl App {
         let top = list.top() - d.scroll;
         let now = self.time;
         let mut click: Option<(Line, u8)> = None; // 0 row, 1 checkbox
+        let mut menu_req: Option<(Pos2, String, bool)> = None;
         for l in lines.iter() {
             let y = top + l.y;
             if y > list.bottom() || y + l.h + 8.0 < list.top() {
@@ -1279,8 +1440,17 @@ impl App {
                     } else if resp.clicked() {
                         click = Some((*l, 0));
                     }
+                    if resp.secondary_clicked() {
+                        let local = matches!(d.places.get(c.place).and_then(|p| p.spec.as_ref()), Some(Spec::Local(_))) && !d.is_mock();
+                        if let Some(pos) = resp.interact_pointer_pos() {
+                            menu_req = Some((pos, c.path.clone(), local));
+                        }
+                    }
                 }
             }
+        }
+        if let Some((pos, path, local)) = menu_req {
+            d.copy_menu = Some((pos, path, local, Instant::now()));
         }
         if let Some((l, what)) = click {
             let gid = d.groups[l.group].id;
@@ -1670,6 +1840,11 @@ fn dupes_preview(ui: &mut Ui, panel: Rect, d: &mut DupesUi, theme: &Theme) {
         d.selected = None;
         return;
     };
+    // photos and videos: a preview of every copy
+    if d.groups[gi].media.is_visual() {
+        dupes_preview_media(ui, panel, d, gi, ci, theme);
+        return;
+    }
     let ctx = ui.ctx().clone();
     let (media, seed, ext) = (d.groups[gi].media, d.groups[gi].seed, d.groups[gi].ext.clone());
     let tex = d.thumb(&ctx, gi);
@@ -1732,60 +1907,13 @@ fn dupes_preview(ui: &mut Ui, panel: Rect, d: &mut DupesUi, theme: &Theme) {
         }
     }
 
-    // title
-    let mut y = pr.bottom() + 16.0;
-    let size = fmt_size(g.size);
-    let sw = p.layout_no_wrap(size.clone(), display(18.0), theme.text).size().x;
-    let name = widgets::truncate(&p, &g.name, &display(18.0), inner.width() - sw - 14.0);
-    p.text(Pos2::new(inner.left(), y), Align2::LEFT_TOP, name, display(18.0), theme.text);
-    p.text(Pos2::new(inner.right(), y), Align2::RIGHT_TOP, size, display(18.0), theme.text);
-    y += 28.0;
-    let kind = match media {
-        Media::Photo => tr("Photo"),
-        Media::Raw => tr("RAW photo"),
-        Media::Video => tr("Video"),
-        Media::Audio => tr("Audio"),
-        Media::Other => tr("File"),
-    };
-    p.text(Pos2::new(inner.left(), y), Align2::LEFT_TOP, trf("{kind} · {n} identical copies", &[("kind", &kind), ("n", &g.copies.len())]), font(12.0), theme.text_faint);
-    y += 26.0;
-
-    // facts
-    let mut facts: Vec<(&str, String)> = Vec::new();
-    if let Some((w, h)) = meta.dims {
-        facts.push((tr("Dimensions"), format!("{w} × {h}")));
-    }
-    if let Some(s) = meta.duration {
-        facts.push((tr("Duration"), fmt_duration(s)));
-    }
-    if let Some(t) = meta.taken {
-        facts.push((if media.is_visual() { tr("Taken") } else { tr("Created") }, fmt_date(t)));
-    }
-    if let Some(dev) = &meta.device {
-        facts.push((tr("Device"), dev.clone()));
-    }
-    let hx = &g.digest;
-    if hx.len() > 16 {
-        facts.push((tr("Fingerprint"), format!("{} … {}", &hx[..8], &hx[hx.len() - 8..])));
-    }
-    // as wide as the longest label (they vary a lot between languages)
-    let label_w = facts.iter().map(|(k, _)| p.layout_no_wrap(k.to_string(), font(12.0), Color32::WHITE).size().x).fold(0.0f32, f32::max).max(82.0) + 14.0;
-    let label_w = label_w.min(inner.width() * 0.45);
-    for (k, v) in facts.iter() {
-        p.text(Pos2::new(inner.left(), y), Align2::LEFT_TOP, *k, font(12.0), theme.text_faint);
-        let v = widgets::truncate(&p, v, &font(12.5), inner.width() - label_w);
-        p.text(Pos2::new(inner.left() + label_w, y), Align2::LEFT_TOP, v, font(12.5), theme.text);
-        y += 21.0;
-    }
-    y += 10.0;
-    p.line_segment([Pos2::new(inner.left(), y), Pos2::new(inner.right(), y)], Stroke::new(1.0, with_alpha(theme.stroke, 0.6)));
-    y += 14.0;
-    super::home::section_label(ui, Pos2::new(inner.left(), y), tr("COPIES"), theme);
-    y += 22.0;
+    // title, facts, "COPIES"
+    let mut y = preview_head(ui, &p, inner, pr.bottom() + 16.0, g, media, &meta, theme);
 
     // copies, each with its whole path (wrapped)
     let mut toggle = None;
     let mut pick = None;
+    let mut menu_req: Option<(Pos2, String, bool)> = None;
     for (k, c) in g.copies.iter().enumerate() {
         let label = if c.locked { tr("Library") } else if c.marked { tr("Remove") } else { tr("Keep") };
         let col = if c.locked { theme.text_dim } else if c.marked { theme.danger } else { theme.ok };
@@ -1849,7 +1977,271 @@ fn dupes_preview(ui: &mut Ui, panel: Rect, d: &mut DupesUi, theme: &Theme) {
         if resp.hovered() && !pill_resp.hovered() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
+        if resp.secondary_clicked() {
+            if let Some(pos) = resp.interact_pointer_pos() {
+                menu_req = Some((pos, c.path.clone(), is_local(d, c.place) && !d.is_mock()));
+            }
+        }
         y += row_h;
+    }
+    if let Some((pos, path, local)) = menu_req {
+        d.copy_menu = Some((pos, path, local, Instant::now()));
+    }
+    if let Some(k) = toggle {
+        d.toggle_copy(gi, k);
+    }
+    if let Some(k) = pick {
+        d.selected = Some((gid, k));
+        d.expanded.insert(gid);
+        d.reveal = true;
+    }
+}
+
+/// Name and size, what kind of file, its facts and the "COPIES" label of the
+/// preview panel, from `y`. Returns where the copies start.
+fn preview_head(ui: &mut Ui, p: &Painter, inner: Rect, y0: f32, g: &Group, media: Media, meta: &Meta, theme: &Theme) -> f32 {
+    let mut y = y0;
+    let size = fmt_size(g.size);
+    let sw = p.layout_no_wrap(size.clone(), display(18.0), theme.text).size().x;
+    let name = widgets::truncate(p, &g.name, &display(18.0), inner.width() - sw - 14.0);
+    p.text(Pos2::new(inner.left(), y), Align2::LEFT_TOP, name, display(18.0), theme.text);
+    p.text(Pos2::new(inner.right(), y), Align2::RIGHT_TOP, size, display(18.0), theme.text);
+    y += 28.0;
+    let kind = match media {
+        Media::Photo => tr("Photo"),
+        Media::Raw => tr("RAW photo"),
+        Media::Video => tr("Video"),
+        Media::Audio => tr("Audio"),
+        Media::Other => tr("File"),
+    };
+    p.text(Pos2::new(inner.left(), y), Align2::LEFT_TOP, trf("{kind} · {n} identical copies", &[("kind", &kind), ("n", &g.copies.len())]), font(12.0), theme.text_faint);
+    y += 26.0;
+
+    // facts
+    let mut facts: Vec<(&str, String)> = Vec::new();
+    if let Some((w, h)) = meta.dims {
+        facts.push((tr("Dimensions"), format!("{w} × {h}")));
+    }
+    if let Some(s) = meta.duration {
+        facts.push((tr("Duration"), fmt_duration(s)));
+    }
+    if let Some(t) = meta.taken {
+        facts.push((if media.is_visual() { tr("Taken") } else { tr("Created") }, fmt_date(t)));
+    }
+    if let Some(dev) = &meta.device {
+        facts.push((tr("Device"), dev.clone()));
+    }
+    let hx = &g.digest;
+    if hx.len() > 16 {
+        facts.push((tr("Fingerprint"), format!("{} … {}", &hx[..8], &hx[hx.len() - 8..])));
+    }
+    // as wide as the longest label (they vary a lot between languages)
+    let label_w = facts.iter().map(|(k, _)| p.layout_no_wrap(k.to_string(), font(12.0), Color32::WHITE).size().x).fold(0.0f32, f32::max).max(82.0) + 14.0;
+    let label_w = label_w.min(inner.width() * 0.45);
+    for (k, v) in facts.iter() {
+        p.text(Pos2::new(inner.left(), y), Align2::LEFT_TOP, *k, font(12.0), theme.text_faint);
+        let v = widgets::truncate(p, v, &font(12.5), inner.width() - label_w);
+        p.text(Pos2::new(inner.left() + label_w, y), Align2::LEFT_TOP, v, font(12.5), theme.text);
+        y += 21.0;
+    }
+    y += 10.0;
+    p.line_segment([Pos2::new(inner.left(), y), Pos2::new(inner.right(), y)], Stroke::new(1.0, with_alpha(theme.stroke, 0.6)));
+    y += 14.0;
+    super::home::section_label(ui, Pos2::new(inner.left(), y), tr("COPIES"), theme);
+    y + 22.0
+}
+
+/// Preview panel of a photo or video group: every copy gets its own picture,
+/// one under the other, in a column that scrolls when they do not all fit.
+fn dupes_preview_media(ui: &mut Ui, panel: Rect, d: &mut DupesUi, gi: usize, ci: usize, theme: &Theme) {
+    let p = ui.painter().clone();
+    let ctx = ui.ctx().clone();
+    let inner = panel.shrink2(Vec2::new(18.0, 18.0));
+    let gid = d.groups[gi].id;
+    if d.panel_gid != Some(gid) {
+        d.panel_gid = Some(gid);
+        d.panel_scroll = 0.0;
+    }
+    d.ask_meta(gi);
+    let meta = d.meta_of(gi);
+    let (media, seed, ext) = (d.groups[gi].media, d.groups[gi].seed, d.groups[gi].ext.clone());
+    let copies: Vec<Copy> = d.groups[gi].copies.clone();
+    let ci = ci.min(copies.len().saturating_sub(1));
+    let mock = d.is_mock();
+    let local: Vec<bool> = copies.iter().map(|c| !mock && matches!(d.places.get(c.place).and_then(|p| p.spec.as_ref()), Some(Spec::Local(_)))).collect();
+
+    let y0 = preview_head(ui, &p, inner, inner.top(), &d.groups[gi], media, &meta, theme);
+    let area = Rect::from_min_max(Pos2::new(inner.left() - 8.0, y0), Pos2::new(inner.right() + 8.0, panel.bottom() - 10.0));
+    let cw = area.width() - 12.0; // the scrollbar's room
+    let fh = (cw * 0.62).clamp(110.0, 230.0);
+    const GAP: f32 = 10.0;
+
+    // each copy's path, wrapped, and the height of its card
+    let lay: Vec<(&str, Color32, f32, Arc<egui::Galley>, f32)> = copies
+        .iter()
+        .map(|c| {
+            let label = if c.locked { tr("Library") } else if c.marked { tr("Remove") } else { tr("Keep") };
+            let col = if c.locked { theme.text_dim } else if c.marked { theme.danger } else { theme.ok };
+            let lw = p.layout_no_wrap(label.to_string(), bold(11.5), col).size().x;
+            let room = cw - 46.0 - 10.0 - (lw + 22.0) - 10.0;
+            let mut path_g = p.layout(c.path.clone(), font(11.5), theme.text_dim, room);
+            if path_g.rows.len() > 3 {
+                // very deep paths: keep the start and the end, on three lines at most
+                let short = truncate_middle(&p, &c.path, &font(11.5), room * 2.7);
+                path_g = p.layout(short, font(11.5), theme.text_dim, room);
+            }
+            let row_h = 30.0 + path_g.size().y + 10.0;
+            (label, col, lw, path_g, row_h)
+        })
+        .collect();
+    let content_h: f32 = lay.iter().map(|l| fh + l.4 + 12.0 + GAP).sum::<f32>() - GAP;
+
+    // scrolling
+    let max_scroll = (content_h - area.height()).max(0.0);
+    if d.copy_menu.is_none() && ui.rect_contains_pointer(panel) {
+        d.panel_scroll -= ui.input(|i| i.smooth_scroll_delta.y);
+    }
+    d.panel_scroll = d.panel_scroll.clamp(0.0, max_scroll);
+
+    let lp = p.with_clip_rect(area.intersect(ui.clip_rect()));
+    let mut toggle = None;
+    let mut pick = None;
+    let mut menu_req: Option<(Pos2, String, bool)> = None;
+    let mut y = area.top() - d.panel_scroll;
+    for (k, c) in copies.iter().enumerate() {
+        let (label, col, lw, path_g, row_h) = &lay[k];
+        let h = fh + row_h + 12.0;
+        let card = Rect::from_min_size(Pos2::new(area.left(), y), Vec2::new(cw, h));
+        y += h + GAP;
+        if card.bottom() < area.top() || card.top() > area.bottom() {
+            continue;
+        }
+        let id = Id::new(("dupes-pm", gid, k));
+        let resp = ui.interact(card.intersect(area), id, Sense::click());
+        let sel = k == ci;
+        let hv = ctx.animate_bool_with_time(id.with("h"), resp.hovered() || sel, 0.1);
+        lp.rect_filled(card, cr(10.0), with_alpha(if sel { lerp_color(theme.surface_hi, theme.accent, 0.2) } else { theme.surface_hi }, 0.5 + 0.5 * hv));
+
+        // the picture of this very copy, in its own shape
+        let pr = Rect::from_min_size(card.left_top() + Vec2::new(6.0, 6.0), Vec2::new(cw - 12.0, fh));
+        lp.rect_filled(pr, cr(8.0), with_alpha(theme.bg_bottom, 0.8));
+        match d.copy_thumb(&ctx, gi, k) {
+            Some((tex, img_aspect)) => {
+                let aspect = img_aspect.clamp(0.3, 4.0);
+                let fr = if pr.width() / pr.height() > aspect {
+                    Rect::from_center_size(pr.center(), Vec2::new(pr.height() * aspect, pr.height()))
+                } else {
+                    Rect::from_center_size(pr.center(), Vec2::new(pr.width(), pr.width() / aspect))
+                };
+                lp.add(RectShape::filled(fr, cr(8.0), Color32::WHITE).with_texture(tex, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0))));
+                if media == Media::Video {
+                    let m = fr.center();
+                    lp.circle_filled(m, 22.0, with_alpha(Color32::BLACK, 0.45));
+                    lp.circle_stroke(m, 22.0, Stroke::new(1.5, with_alpha(Color32::WHITE, 0.8)));
+                    widgets::draw_icon(&lp, Icon::Play, Rect::from_center_size(m + Vec2::new(2.0, 0.0), Vec2::splat(18.0)), Color32::WHITE);
+                    if let Some(s) = meta.duration {
+                        badge(&lp, fr.right_bottom() - Vec2::new(8.0, 8.0), Align2::RIGHT_BOTTOM, &fmt_duration(s));
+                    }
+                    if meta.dims.is_some_and(|(w, _)| w >= 3840) {
+                        badge(&lp, fr.left_top() + Vec2::new(8.0, 8.0), Align2::LEFT_TOP, "4K");
+                    }
+                }
+                if media == Media::Raw {
+                    badge(&lp, fr.left_top() + Vec2::new(8.0, 8.0), Align2::LEFT_TOP, &format!("RAW · {ext}"));
+                }
+            }
+            // not made yet, or none possible (a copy on a server)
+            None => draw_file_art(&lp, pr, media, &ext, seed, theme),
+        }
+
+        // the row under it: where it lives, its whole path, keep / remove
+        let rr = Rect::from_min_size(Pos2::new(card.left(), pr.bottom() + 4.0), Vec2::new(cw, row_h - 4.0));
+        let place = d.places.get(c.place);
+        let icon = place_icon(place.map(|p| p.kind).unwrap_or(PlaceKind::Folder));
+        let tile = Rect::from_center_size(Pos2::new(rr.left() + 22.0, rr.top() + 22.0), Vec2::splat(28.0));
+        lp.rect_filled(tile, cr(7.0), with_alpha(place_color(c.place, theme), 0.18));
+        widgets::draw_icon(&lp, icon, tile.shrink(7.0), place_color(c.place, theme));
+        let pl = place.map(|p| p.label.clone()).unwrap_or_default();
+        let note = if c.protected {
+            tr("protected by a rule").to_string()
+        } else if c.shares && c.marked {
+            tr("clone: frees no space").to_string()
+        } else {
+            fmt_date(c.modified)
+        };
+        let room = cw - 46.0 - 10.0 - (lw + 22.0) - 10.0;
+        let head = format!("{pl}  ·  {note}");
+        lp.text(Pos2::new(rr.left() + 46.0, rr.top() + 14.0), Align2::LEFT_CENTER, widgets::truncate(&lp, &head, &bold(12.0), room), bold(12.0), theme.text);
+        lp.galley(Pos2::new(rr.left() + 46.0, rr.top() + 26.0), path_g.clone(), theme.text_dim);
+
+        // open it, or show it in the file manager
+        if local[k] {
+            let open_r = Rect::from_center_size(Pos2::new(pr.right() - 20.0, pr.top() + 20.0), Vec2::splat(28.0));
+            let reveal_r = open_r.translate(Vec2::new(-34.0, 0.0));
+            for (r, icon, tip, reveal) in [(open_r, Icon::LinkOut, tr("Open"), false), (reveal_r, Icon::Folder, if cfg!(target_os = "macos") { tr("Reveal in Finder") } else { tr("Show in file manager") }, true)] {
+                if !area.intersects(r) {
+                    continue;
+                }
+                let bid = Id::new(("dupes-pm-open", gid, k, reveal));
+                let b = ui.interact(r.intersect(area), bid, Sense::click()).on_hover_text(tip);
+                let bh = ctx.animate_bool_with_time(bid, b.hovered(), 0.1);
+                lp.circle_filled(r.center(), 14.0, with_alpha(Color32::BLACK, 0.4 + 0.25 * bh));
+                widgets::draw_icon(&lp, icon, Rect::from_center_size(r.center(), Vec2::splat(12.0)), Color32::WHITE);
+                if b.hovered() {
+                    ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
+                if b.clicked() {
+                    super::app::os_open(&c.path, reveal);
+                }
+            }
+        }
+
+        // keep / remove switch (copies in a library always stay)
+        let pill = Rect::from_min_size(Pos2::new(rr.right() - 10.0 - lw - 22.0, rr.top() + 11.0), Vec2::new(lw + 22.0, 22.0));
+        let pill_resp = ui.interact(pill.intersect(area), id.with("pill"), if c.locked { Sense::hover() } else { Sense::click() });
+        let pph = ctx.animate_bool_with_time(id.with("ph"), pill_resp.hovered() && !c.locked, 0.1);
+        lp.rect_filled(pill, cr(11.0), with_alpha(*col, 0.16 + 0.14 * pph));
+        lp.rect_stroke(pill, cr(11.0), Stroke::new(1.0, with_alpha(*col, 0.5 + 0.4 * pph)), egui::StrokeKind::Inside);
+        lp.text(pill.center(), Align2::CENTER_CENTER, *label, bold(11.5), *col);
+        if c.locked {
+            pill_resp.clone().on_hover_text(tr("Inside an app's library (Photos, Final Cut…): always kept"));
+        } else if pill_resp.hovered() {
+            ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+
+        if pill_resp.clicked() {
+            toggle = Some(k);
+        } else if resp.double_clicked() && local[k] {
+            super::app::os_open(&c.path, true);
+        } else if resp.clicked() {
+            pick = Some(k);
+        }
+        if resp.hovered() && !pill_resp.hovered() {
+            ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        if resp.secondary_clicked() {
+            if let Some(pos) = resp.interact_pointer_pos() {
+                menu_req = Some((pos, c.path.clone(), local[k]));
+            }
+        }
+    }
+
+    // scrollbar
+    if max_scroll > 0.0 {
+        let track = Rect::from_min_max(Pos2::new(area.right() - 5.0, area.top() + 2.0), Pos2::new(area.right() - 1.0, area.bottom() - 2.0));
+        let thumb_h = (track.height() * area.height() / content_h).max(28.0);
+        let t = d.panel_scroll / max_scroll;
+        let thumb = Rect::from_min_size(Pos2::new(track.left(), track.top() + (track.height() - thumb_h) * t), Vec2::new(track.width(), thumb_h));
+        let resp = ui.interact(thumb.expand2(Vec2::new(4.0, 0.0)), Id::new("dupes-panel-scroll"), Sense::drag());
+        if resp.dragged() {
+            d.panel_scroll = (d.panel_scroll + resp.drag_delta().y * max_scroll / (track.height() - thumb_h).max(1.0)).clamp(0.0, max_scroll);
+        }
+        let hv = ctx.animate_bool_with_time(Id::new("dupes-panel-scroll-h"), resp.hovered() || resp.dragged(), 0.12);
+        p.rect_filled(thumb, cr(2.0), lerp_color(with_alpha(theme.text_faint, 0.6), theme.text_dim, hv));
+    }
+
+    if let Some((pos, path, is_local)) = menu_req {
+        d.copy_menu = Some((pos, path, is_local, Instant::now()));
     }
     if let Some(k) = toggle {
         d.toggle_copy(gi, k);
@@ -2224,6 +2616,34 @@ fn modal_frame_static(ctx: &egui::Context, opened: Instant, size: Vec2, theme: &
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Explorer makes a real, non-blank picture of a JPG, in its own shape;
+    /// a file with no thumbnail gives None.
+    #[cfg(windows)]
+    #[test]
+    fn shell_thumbnail_of_a_photo() {
+        let jpg = r"C:\Windows\Web\Wallpaper\Windows\img0.jpg";
+        if !std::path::Path::new(jpg).exists() {
+            return; // no sample picture on this machine
+        }
+        let img = shell_thumb(jpg, 480).expect("a thumbnail");
+        let [w, h] = img.size;
+        // fitted near the requested size (Explorer may hand back a larger cached one)
+        assert!(w > 100 && h > 100 && w.max(h) <= 1024, "{w}x{h}");
+        let first = img.pixels[0];
+        assert!(img.pixels.iter().any(|p| *p != first), "blank picture");
+        assert!(img.pixels.iter().all(|p| p.a() == 255), "should be opaque");
+        // a path that is not a file
+        assert!(shell_thumb(r"C:\no\such\file.jpg", 480).is_none());
+    }
+
+    #[test]
+    fn copy_previews_are_keyed_apart() {
+        assert_ne!(path_key("F:\\a\\x.jpg"), path_key("F:\\b\\x.jpg"));
+        assert_eq!(path_key("F:\\a\\x.jpg"), path_key("F:\\a\\x.jpg"));
+        // never the same as a group's id
+        assert!(path_key("x") > u32::MAX as u64);
+    }
 
     #[test]
     fn removal_keeps_one_copy_and_libraries() {
