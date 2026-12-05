@@ -151,7 +151,7 @@ impl DupesUi {
             content_h: 0.0,
             run: Run::Idle,
             stale: false,
-            exact: false,
+            exact: true,
             rule_draft: None,
             draft_focus: false,
             add_menu: None,
@@ -473,6 +473,23 @@ impl DupesUi {
             g.manual = false;
             apply_rules(g, &rules, prefer);
         }
+        self.touch();
+    }
+
+    /// A group of exactly two copies, one kept and one removed, none locked:
+    /// the choice can be turned around.
+    fn can_swap(g: &Group) -> bool {
+        g.copies.len() == 2 && g.copies[0].marked != g.copies[1].marked && !g.copies.iter().any(|c| c.locked)
+    }
+
+    /// Keep the copy that was going to be removed, and remove the other.
+    fn swap_pair(&mut self, gi: usize) {
+        let g = &mut self.groups[gi];
+        if !Self::can_swap(g) {
+            return;
+        }
+        g.copies.iter_mut().for_each(|c| c.marked = !c.marked);
+        g.manual = true;
         self.touch();
     }
 
@@ -889,7 +906,12 @@ impl App {
         let rules_top = tools.bottom() + 10.0;
         let rules_h = dupes_rules(ui, Rect::from_min_size(Pos2::new(left.left(), rules_top), Vec2::new(left.width(), 30.0)), &mut d, &theme);
         let actions = Rect::from_min_max(Pos2::new(left.left(), left.bottom() - 58.0), left.max);
-        let list = Rect::from_min_max(Pos2::new(left.left(), rules_top + rules_h + 10.0), Pos2::new(left.right(), actions.top() - 10.0));
+        let head_h = if d.order().is_empty() { 0.0 } else { 28.0 };
+        let head = Rect::from_min_size(Pos2::new(left.left(), rules_top + rules_h + 8.0), Vec2::new(left.width(), head_h));
+        if head_h > 0.0 {
+            dupes_select_all(ui, head, &mut d, &theme);
+        }
+        let list = Rect::from_min_max(Pos2::new(left.left(), head.bottom() + if head_h > 0.0 { 4.0 } else { 2.0 }), Pos2::new(left.right(), actions.top() - 10.0));
         self.dupes_list(ui, list, &mut d);
         self.dupes_actions(ui, actions, &mut d);
         dupes_preview(ui, panel, &mut d, &theme);
@@ -1443,24 +1465,42 @@ impl App {
                         draw_checkbox(&lp, cb, if c.marked { 2 } else { 0 }, cb_resp.hovered(), &theme, 1.0);
                     }
                     // keep / remove tag
+                    // Every row gets a same-width KEEP/DROP tag so the paths line up.
                     let mut x = rr.left() + 40.0;
-                    if !c.marked {
-                        x += tag(&lp, Pos2::new(x, rr.center().y), tr("KEEP"), theme.ok, &theme) + 8.0;
+                    let (keep_t, drop_t) = (tr("KEEP"), tr("DROP"));
+                    let tag_w = [keep_t, drop_t]
+                        .iter()
+                        .map(|t| lp.layout_no_wrap(t.to_string(), bold(10.0), theme.ok).size().x)
+                        .fold(0.0, f32::max)
+                        + 14.0;
+                    if c.marked {
+                        tag(&lp, Pos2::new(x, rr.center().y), drop_t, theme.text_faint, tag_w, &theme);
+                    } else {
+                        tag(&lp, Pos2::new(x, rr.center().y), keep_t, theme.ok, tag_w, &theme);
                     }
+                    x += tag_w + 8.0;
+                    // Optional extras (shield, CLONE) sit by the date so they never shift the path.
+                    let date = fmt_date(c.modified);
+                    let dw = lp.layout_no_wrap(date.clone(), font(11.5), theme.text).size().x;
+                    let mut extra_w = 0.0; // room taken left of the date, right to left
+                    let mut edge = rr.right() - 14.0 - dw - 12.0;
                     if c.protected {
-                        widgets::draw_icon(&lp, Icon::Shield, Rect::from_center_size(Pos2::new(x + 6.0, rr.center().y), Vec2::splat(12.0)), theme.ok);
-                        x += 20.0;
+                        let icon = Rect::from_center_size(Pos2::new(edge - 6.0, rr.center().y), Vec2::splat(12.0));
+                        widgets::draw_icon(&lp, Icon::Shield, icon, theme.ok);
+                        edge -= 20.0;
+                        extra_w += 20.0;
                     }
                     if c.shares && c.marked {
-                        x += tag(&lp, Pos2::new(x, rr.center().y), tr("CLONE"), theme.text_dim, &theme) + 8.0;
+                        let clone_t = tr("CLONE");
+                        let w = lp.layout_no_wrap(clone_t.to_string(), bold(10.0), theme.text_dim).size().x + 14.0;
+                        tag(&lp, Pos2::new(edge - w, rr.center().y), clone_t, theme.text_dim, w, &theme);
+                        extra_w += w + 8.0;
                     }
                     let place_icon = place_icon(d.places.get(c.place).map(|p| p.kind).unwrap_or(PlaceKind::Folder));
                     widgets::draw_icon(&lp, place_icon, Rect::from_center_size(Pos2::new(x + 7.0, rr.center().y), Vec2::splat(13.0)), place_color(c.place, &theme));
                     x += 22.0;
-                    let date = fmt_date(c.modified);
-                    let dw = lp.layout_no_wrap(date.clone(), font(11.5), theme.text).size().x;
                     let shown = DupesUi::shown(c, &g.name);
-                    let path = truncate_middle(&lp, &shown, &font(12.5), rr.right() - 16.0 - dw - 20.0 - x);
+                    let path = truncate_middle(&lp, &shown, &font(12.5), rr.right() - 16.0 - dw - 20.0 - x - extra_w);
                     if resp.hovered() {
                         resp.clone().on_hover_text(&c.path);
                     }
@@ -1753,6 +1793,39 @@ fn dupes_toolbar(ui: &mut Ui, r: Rect, d: &mut DupesUi, theme: &Theme) {
     }
 }
 
+/// Header above the list: one checkbox for all groups, in the same column as
+/// each group's own checkbox. Clicking it is the same as clicking every group's.
+fn dupes_select_all(ui: &mut Ui, r: Rect, d: &mut DupesUi, theme: &Theme) {
+    let p = ui.painter().clone();
+    // only the groups shown: a search or filter hides the others, and they stay as they are
+    let shown = d.order();
+    let total = shown.len();
+    let on_n = shown.iter().filter(|gi| d.groups[**gi].marked() > 0).count();
+    let state = if on_n == 0 { 0 } else if on_n == total { 2 } else { 1 };
+    // same x as the group checkboxes (list.left() + 20)
+    let cb = Rect::from_center_size(Pos2::new(r.left() + 20.0, r.center().y), Vec2::splat(18.0));
+    let hit = Rect::from_min_max(r.min, Pos2::new((r.left() + 240.0).min(r.right()), r.bottom()));
+    let id = Id::new("dupes-groups-all");
+    let resp = ui.interact(hit, id, Sense::click());
+    let h = ui.ctx().animate_bool_with_time(id, resp.hovered(), 0.1);
+    draw_checkbox(&p, cb, state, resp.hovered(), theme, 1.0);
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    p.text(Pos2::new(r.left() + 44.0, r.center().y), Align2::LEFT_CENTER, tr("Select all groups"), bold(12.0), lerp_color(theme.text_dim, theme.text, h));
+    let count = format!("{} / {}", on_n, total);
+    p.text(Pos2::new(r.right() - 14.0, r.center().y), Align2::RIGHT_CENTER, count, font(11.5), theme.text_faint);
+    if resp.clicked() {
+        // all selected -> clear all; otherwise select the ones that are not
+        let clear = state == 2;
+        for gi in shown {
+            if (d.groups[gi].marked() > 0) == clear {
+                d.toggle_group(gi);
+            }
+        }
+    }
+}
+
 /// The "always keep" rules, as chips that wrap. Returns the height used.
 fn dupes_rules(ui: &mut Ui, r: Rect, d: &mut DupesUi, theme: &Theme) -> f32 {
     let p = ui.painter().clone();
@@ -1969,7 +2042,7 @@ fn dupes_preview(ui: &mut Ui, panel: Rect, d: &mut DupesUi, theme: &Theme) {
     }
 
     // title, facts, "COPIES"
-    let mut y = preview_head(ui, &p, inner, pr.bottom() + 16.0, g, media, &meta, theme);
+    let (mut y, swap) = preview_head(ui, &p, inner, pr.bottom() + 16.0, g, media, &meta, theme);
 
     // copies, each with its whole path (wrapped)
     let mut toggle = None;
@@ -2048,6 +2121,10 @@ fn dupes_preview(ui: &mut Ui, panel: Rect, d: &mut DupesUi, theme: &Theme) {
     if let Some((pos, path, local)) = menu_req {
         d.copy_menu = Some((pos, path, local, Instant::now()));
     }
+    if swap {
+        d.swap_pair(gi);
+        ui.ctx().request_repaint();
+    }
     if let Some(k) = toggle {
         d.toggle_copy(gi, k);
     }
@@ -2060,7 +2137,7 @@ fn dupes_preview(ui: &mut Ui, panel: Rect, d: &mut DupesUi, theme: &Theme) {
 
 /// Name and size, what kind of file, its facts and the "COPIES" label of the
 /// preview panel, from `y`. Returns where the copies start.
-fn preview_head(ui: &mut Ui, p: &Painter, inner: Rect, y0: f32, g: &Group, media: Media, meta: &Meta, theme: &Theme) -> f32 {
+fn preview_head(ui: &mut Ui, p: &Painter, inner: Rect, y0: f32, g: &Group, media: Media, meta: &Meta, theme: &Theme) -> (f32, bool) {
     let mut y = y0;
     let size = fmt_size(g.size);
     let sw = p.layout_no_wrap(size.clone(), display(18.0), theme.text).size().x;
@@ -2108,8 +2185,31 @@ fn preview_head(ui: &mut Ui, p: &Painter, inner: Rect, y0: f32, g: &Group, media
     y += 10.0;
     p.line_segment([Pos2::new(inner.left(), y), Pos2::new(inner.right(), y)], Stroke::new(1.0, with_alpha(theme.stroke, 0.6)));
     y += 14.0;
-    super::home::section_label(ui, Pos2::new(inner.left(), y), tr("COPIES"), theme);
-    y + 22.0
+    let label = tr("COPIES");
+    super::home::section_label(ui, Pos2::new(inner.left(), y), label, theme);
+    // swap which of two copies is kept: enabled for one kept + one removed
+    let lw = p.layout_no_wrap(label.to_string(), bold(11.0), theme.text_faint).size().x;
+    let text = tr("Swap");
+    let tw = p.layout_no_wrap(text.to_string(), bold(11.0), theme.text).size().x;
+    let btn = Rect::from_min_size(Pos2::new(inner.left() + lw + 12.0, y - 4.0), Vec2::new(tw + 36.0, 22.0));
+    let on = DupesUi::can_swap(g);
+    let id = Id::new("dupes-swap");
+    let resp = ui.interact(btn, id, if on { Sense::click() } else { Sense::hover() });
+    let h = ui.ctx().animate_bool_with_time(id, resp.hovered() && on, 0.1);
+    let col = if on { lerp_color(theme.text_dim, theme.accent, h) } else { with_alpha(theme.text_faint, 0.5) };
+    p.rect_stroke(btn, cr(11.0), Stroke::new(1.0, with_alpha(col, if on { 0.6 + 0.4 * h } else { 0.5 })), egui::StrokeKind::Inside);
+    widgets::draw_icon(p, Icon::Swap, Rect::from_center_size(Pos2::new(btn.left() + 14.0, btn.center().y), Vec2::splat(12.0)), col);
+    p.text(Pos2::new(btn.left() + 26.0, btn.center().y), Align2::LEFT_CENTER, text, bold(11.0), col);
+    let tip = if on {
+        tr("Swap which copy is kept and which is removed")
+    } else {
+        tr("Needs exactly two copies, one kept and one removed")
+    };
+    let resp = resp.on_hover_text(tip);
+    if on && resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    (y + 22.0, on && resp.clicked())
 }
 
 /// Preview panel of a photo or video group: every copy gets its own picture,
@@ -2131,7 +2231,11 @@ fn dupes_preview_media(ui: &mut Ui, panel: Rect, d: &mut DupesUi, gi: usize, ci:
     let mock = d.is_mock();
     let local: Vec<bool> = copies.iter().map(|c| !mock && matches!(d.places.get(c.place).and_then(|p| p.spec.as_ref()), Some(Spec::Local(_)))).collect();
 
-    let y0 = preview_head(ui, &p, inner, inner.top(), &d.groups[gi], media, &meta, theme);
+    let (y0, swap) = preview_head(ui, &p, inner, inner.top(), &d.groups[gi], media, &meta, theme);
+    if swap {
+        d.swap_pair(gi);
+        ui.ctx().request_repaint();
+    }
     let area = Rect::from_min_max(Pos2::new(inner.left() - 8.0, y0), Pos2::new(inner.right() + 8.0, panel.bottom() - 10.0));
     let cw = area.width() - 12.0; // the scrollbar's room
     let fh = (cw * 0.62).clamp(110.0, 230.0);
@@ -2343,11 +2447,11 @@ fn draw_checkbox(p: &Painter, b: Rect, state: u8, hovered: bool, theme: &Theme, 
 }
 
 /// Small rounded tag; returns its width.
-fn tag(p: &Painter, left_center: Pos2, text: &str, color: Color32, _theme: &Theme) -> f32 {
+fn tag(p: &Painter, left_center: Pos2, text: &str, color: Color32, min_w: f32, _theme: &Theme) -> f32 {
     let g = p.layout_no_wrap(text.to_string(), bold(10.0), color);
-    let r = Rect::from_min_size(Pos2::new(left_center.x, left_center.y - 9.0), Vec2::new(g.size().x + 14.0, 18.0));
+    let r = Rect::from_min_size(Pos2::new(left_center.x, left_center.y - 9.0), Vec2::new((g.size().x + 14.0).max(min_w), 18.0));
     p.rect_filled(r, cr(9.0), with_alpha(color, 0.16));
-    p.galley(Pos2::new(r.left() + 7.0, r.center().y - g.size().y / 2.0), g, color);
+    p.galley(Pos2::new(r.center().x - g.size().x / 2.0, r.center().y - g.size().y / 2.0), g, color);
     r.width()
 }
 
@@ -2793,6 +2897,59 @@ mod tests {
         assert_eq!(d.expanded.len(), 1);
         assert!(d.expanded.contains(&d.groups[gi].id));
         assert_eq!(d.selected.map(|s| s.0), Some(d.groups[gi].id));
+    }
+
+    #[test]
+    fn swap_turns_a_kept_and_removed_pair_around() {
+        let mut d = DupesUi::new();
+        d.add_place(place_for(&Target::Folder("/p/Pictures".into())));
+        d.add_place(place_for(&Target::Folder("/p/Backup".into())));
+        let f = |place, path: &str, mtime| FoundFile { place, path: path.into(), mtime, shares_data: false };
+        d.merge(vec![(0, vec![
+            FoundGroup { key: 1, size: 10, digest: "ab".into(), files: vec![f(0, "/p/Pictures/a.mov", 10), f(1, "/p/Backup/a.mov", 20)] },
+            FoundGroup { key: 2, size: 20, digest: "cd".into(), files: vec![f(0, "/p/Pictures/b.mov", 10), f(1, "/p/Backup/b.mov", 20), f(1, "/p/Backup/x/b.mov", 30)] },
+            FoundGroup { key: 3, size: 30, digest: "ef".into(), files: vec![f(0, "/p/Pictures/Photos Library.photoslibrary/originals/c.mov", 10), f(1, "/p/Backup/c.mov", 20)] },
+        ])]);
+        let at = |d: &DupesUi, size| d.groups.iter().position(|g| g.size == size).unwrap();
+        let marks = |d: &DupesUi, gi: usize| d.groups[gi].copies.iter().map(|c| c.marked).collect::<Vec<_>>();
+
+        // a pair with one kept and one removed: swapping turns it around, and back
+        let pair = at(&d, 10);
+        assert!(DupesUi::can_swap(&d.groups[pair]));
+        let before = marks(&d, pair);
+        assert_eq!(before.iter().filter(|m| **m).count(), 1);
+        d.swap_pair(pair);
+        let after = marks(&d, pair);
+        assert_eq!(after, before.iter().map(|m| !m).collect::<Vec<_>>());
+        assert!(d.groups[pair].manual, "rules must not undo a swap");
+        assert!(DupesUi::can_swap(&d.groups[pair]));
+        d.swap_pair(pair);
+        assert_eq!(marks(&d, pair), before);
+
+        // both kept, or both removed: nothing to swap, and nothing changes
+        for all in [false, true] {
+            d.groups[pair].copies.iter_mut().for_each(|c| c.marked = all);
+            assert!(!DupesUi::can_swap(&d.groups[pair]));
+            d.swap_pair(pair);
+            assert_eq!(marks(&d, pair), vec![all, all]);
+        }
+
+        // more than two copies
+        let three = at(&d, 20);
+        assert_eq!(d.groups[three].copies.len(), 3);
+        assert!(!DupesUi::can_swap(&d.groups[three]));
+        let before = marks(&d, three);
+        d.swap_pair(three);
+        assert_eq!(marks(&d, three), before);
+
+        // a copy inside an app's library always stays: no swap
+        let lib = at(&d, 30);
+        assert!(d.groups[lib].copies.iter().any(|c| c.locked));
+        d.groups[lib].copies.iter_mut().for_each(|c| c.marked = !c.locked);
+        assert!(!DupesUi::can_swap(&d.groups[lib]));
+        let before = marks(&d, lib);
+        d.swap_pair(lib);
+        assert_eq!(marks(&d, lib), before);
     }
 
     #[test]

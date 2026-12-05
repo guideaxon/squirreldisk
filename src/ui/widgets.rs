@@ -408,6 +408,8 @@ pub enum Icon {
     Expand,
     /// Chevron pointing up.
     Collapse,
+    /// Two arrows in opposite directions (swap).
+    Swap,
 }
 
 pub fn draw_icon(p: &Painter, icon: Icon, r: Rect, c: Color32) {
@@ -553,6 +555,12 @@ pub fn draw_icon(p: &Painter, icon: Icon, r: Rect, c: Color32) {
         }
         Icon::Collapse => {
             p.line(vec![at(-0.55, 0.25), at(0.0, -0.3), at(0.55, 0.25)], st);
+        }
+        Icon::Swap => {
+            p.line_segment([at(-0.6, -0.3), at(0.6, -0.3)], st);
+            p.line(vec![at(0.2, -0.7), at(0.65, -0.3), at(0.2, 0.1)], st);
+            p.line_segment([at(0.6, 0.35), at(-0.6, 0.35)], st);
+            p.line(vec![at(-0.2, -0.05), at(-0.65, 0.35), at(-0.2, 0.75)], st);
         }
         Icon::Acorn => acorn(p, ctr, s, c, None),
     }

@@ -1111,9 +1111,13 @@ pub fn os_open(path: &str, reveal: bool) {
     }
     #[cfg(windows)]
     {
+        use std::os::windows::process::CommandExt;
         cmd = std::process::Command::new("explorer");
         if reveal {
-            cmd.arg(format!("/select,{path}"));
+            // Explorer wants `/select,"C:\a b\f.txt"`: only the path quoted. `arg`
+            // would quote the whole thing when the path has a space, and Explorer
+            // then gives up and opens Documents.
+            cmd.raw_arg(format!("/select,\"{}\"", path.replace('/', "\\")));
         } else {
             cmd.arg(path);
         }
