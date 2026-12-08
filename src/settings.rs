@@ -72,6 +72,9 @@ pub struct Settings {
     pub folder_menu: bool,
     /// The `squirreldisk` command was set up (or tried) at first launch.
     pub cli_offered: bool,
+    /// Duplicate finder: fewer parallel readers on drives other than the
+    /// system one (kinder to USB and spinning disks). Off: 4 everywhere.
+    pub limit_disk_readers: bool,
 }
 
 impl Default for Settings {
@@ -95,6 +98,7 @@ impl Default for Settings {
             sponsor_measurement: true,
             folder_menu: false,
             cli_offered: false,
+            limit_disk_readers: true,
         }
     }
 }

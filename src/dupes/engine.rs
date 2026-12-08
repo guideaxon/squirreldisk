@@ -46,11 +46,13 @@ pub struct Options {
     pub min_size: u64,
     /// Read every byte of big files instead of samples.
     pub exact: bool,
+    /// Two readers on disks other than the startup one, instead of four.
+    pub limit_readers: bool,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Options { min_size: 64 * 1024, exact: false }
+        Options { min_size: 64 * 1024, exact: false, limit_readers: true }
     }
 }
 
@@ -343,6 +345,19 @@ struct State {
     confirm: Kind,
 }
 
+/// Parallel readers for a disk, server or account.
+fn reader_threads(kind: &ExecKind, boot: Option<u64>, limit: bool) -> usize {
+    match kind {
+        // the startup SSD reads fast in parallel; external disks, often
+        // spinning or on USB, are kinder to fewer readers (unless asked not to)
+        ExecKind::Local(d) if Some(*d) == boot => 4,
+        ExecKind::Local(_) if limit => 2,
+        ExecKind::Local(_) => 4,
+        ExecKind::Ssh(_) => 1,
+        ExecKind::Rclone(_) => 3,
+    }
+}
+
 fn coordinate(inner: Arc<Inner>, specs: Vec<Spec>, opts: Options) {
     let (tx, rx) = channel::<Msg>();
     // executors, shared by places on the same disk / host / account
@@ -350,7 +365,7 @@ fn coordinate(inner: Arc<Inner>, specs: Vec<Spec>, opts: Options) {
     let mut place_exec = Vec::new();
     for spec in &specs {
         let kind = match spec {
-            Spec::Local(p) => ExecKind::Local(crate::scan::platform::device_of(p).unwrap_or(0)),
+            Spec::Local(p) => ExecKind::Local(crate::scan::platform::volume_of(p).unwrap_or(0)),
             Spec::Ssh { host, .. } => ExecKind::Ssh(host.clone()),
             Spec::Rclone(r) => ExecKind::Rclone(r.split(':').next().unwrap_or(r).to_string()),
         };
@@ -363,16 +378,9 @@ fn coordinate(inner: Arc<Inner>, specs: Vec<Spec>, opts: Options) {
         };
         place_exec.push(e);
     }
-    let boot = crate::scan::platform::device_of(Path::new("/"));
+    let boot = crate::scan::platform::boot_volume();
     for e in &execs {
-        let threads = match &e.kind {
-            // the startup SSD reads fast in parallel; external disks, often
-            // spinning or on USB, are kinder to fewer readers
-            ExecKind::Local(d) if Some(*d) == boot => 4,
-            ExecKind::Local(_) => 2,
-            ExecKind::Ssh(_) => 1,
-            ExecKind::Rclone(_) => 3,
-        };
+        let threads = reader_threads(&e.kind, boot, opts.limit_readers);
         for _ in 0..threads {
             let (q, tx, inner, kind) = (e.queue.clone(), tx.clone(), inner.clone(), e.kind.clone());
             std::thread::spawn(move || hash_worker(q, tx, inner, kind));
@@ -1061,10 +1069,9 @@ mod tests {
         std::fs::write(dir.join("a/s1"), &small).unwrap();
         std::fs::write(dir.join("b/s2"), &small).unwrap();
         std::fs::write(dir.join("c/alone"), vec![1u8; 3000]).unwrap();
-        #[cfg(unix)]
         std::fs::hard_link(dir.join("a/s1"), dir.join("c/hardlink")).unwrap();
         let specs = vec![Spec::Local(dir.join("a")), Spec::Local(dir.join("b")), Spec::Local(dir.join("c")), Spec::Local(dir.join("a/sub"))];
-        let f = Finder::start(specs.clone(), Options { min_size: 1000, exact: false });
+        let f = Finder::start(specs.clone(), Options { min_size: 1000, exact: false, ..Options::default() });
         wait(&f);
         let mut seen = 0;
         let mut groups: Vec<FoundGroup> = f.changes_since(&mut seen).unwrap().into_iter().flat_map(|(_, g)| g).collect();
@@ -1080,13 +1087,35 @@ mod tests {
         assert!(st.done && !st.walking);
         assert_eq!(st.places.iter().filter(|p| p.error.is_some()).count(), 0);
         // exact mode finds the same
-        let f = Finder::start(specs, Options { min_size: 1000, exact: true });
+        let f = Finder::start(specs, Options { min_size: 1000, exact: true, ..Options::default() });
         wait(&f);
         let mut seen = 0;
         assert_eq!(f.changes_since(&mut seen).unwrap().into_iter().flat_map(|(_, g)| g).count(), 2);
         // nothing new since
         assert!(f.changes_since(&mut seen).is_none());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn other_disks_get_fewer_readers_unless_turned_off() {
+        let (boot, usb) = (ExecKind::Local(7), ExecKind::Local(9));
+        assert_eq!(reader_threads(&boot, Some(7), true), 4);
+        assert_eq!(reader_threads(&usb, Some(7), true), 2);
+        assert_eq!(reader_threads(&usb, Some(7), false), 4);
+        // boot volume unknown: nothing is the startup disk
+        assert_eq!(reader_threads(&boot, None, true), 2);
+        assert_eq!(reader_threads(&ExecKind::Ssh("h".into()), Some(7), false), 1);
+        assert_eq!(reader_threads(&ExecKind::Rclone("r".into()), Some(7), false), 3);
+    }
+
+    #[test]
+    fn volumes_are_told_apart() {
+        use crate::scan::platform::{boot_volume, volume_of};
+        let boot = boot_volume();
+        assert!(boot.is_some());
+        let tmp = volume_of(&std::env::temp_dir());
+        assert!(tmp.is_some());
+        assert_eq!(volume_of(&std::env::temp_dir()), tmp);
     }
 
     #[test]

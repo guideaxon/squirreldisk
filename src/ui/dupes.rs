@@ -84,6 +84,8 @@ pub struct DupesUi {
     pub stale: bool,
     /// Compare every byte of big files rather than samples.
     pub exact: bool,
+    /// From Settings, refreshed every frame: fewer readers on non-system disks.
+    pub limit_readers: bool,
     /// Rule being typed, and whether its field still needs the focus.
     pub rule_draft: Option<String>,
     pub draft_focus: bool,
@@ -152,6 +154,7 @@ impl DupesUi {
             run: Run::Idle,
             stale: false,
             exact: true,
+            limit_readers: true,
             rule_draft: None,
             draft_focus: false,
             add_menu: None,
@@ -218,7 +221,7 @@ impl DupesUi {
         }
         let specs: Vec<Spec> = self.places.iter().filter_map(|p| p.spec.clone()).collect();
         self.touch();
-        self.run = if specs.is_empty() { Run::Idle } else { Run::Real { finder: Finder::start(specs, Options { exact: self.exact, ..Options::default() }), seen: 0, status: Status::default() } };
+        self.run = if specs.is_empty() { Run::Idle } else { Run::Real { finder: Finder::start(specs, Options { exact: self.exact, limit_readers: self.limit_readers, ..Options::default() }), seen: 0, status: Status::default() } };
         self.groups.clear();
     }
 
@@ -868,6 +871,7 @@ impl App {
             self.screen = Screen::Home;
             return;
         };
+        d.limit_readers = self.settings.limit_disk_readers;
         let theme = self.theme.clone();
         let was_scanning = d.is_scanning();
         d.poll();

@@ -360,7 +360,7 @@ impl App {
                 }
                 y += 50.0;
 
-                let rows: [(&str, &str, u8); 7] = [
+                let rows: [(&str, &str, u8); 8] = [
                     (tr("Sound effects"), tr("Plops, crunches and a little fanfare"), 0),
                     (tr("Shader effects"), tr("GPU-rendered, anti-aliased segments (turn off on very old GPUs)"), 1),
                     (tr("Watch for changes"), tr("Update the chart when files change on disk"), 2),
@@ -368,6 +368,7 @@ impl App {
                 (tr("Install updates automatically"), tr("Download new versions in the background and apply them on restart"), 6),
                     (tr("Personalized sponsors"), tr("Picked on this computer from disk categories; nothing about you is sent"), 4),
                     (tr("Anonymous sponsor stats"), tr("Daily view totals and click counts, with no ID of any kind"), 5),
+                    (tr("Gentle on other drives"), tr("Duplicate finder: fewer parallel readers on USB and other drives"), 7),
                 ];
                 for (label, sub, k) in rows {
                     let r = Rect::from_min_size(Pos2::new(x0, y), Vec2::new(w, 44.0));
@@ -382,6 +383,7 @@ impl App {
                         3 => &mut s.auto_update,
                         4 => &mut s.personalized_sponsors,
                     6 => &mut s.auto_install,
+                        7 => &mut s.limit_disk_readers,
                         _ => &mut s.sponsor_measurement,
                     };
                     widgets::toggle(ui, tgl, Id::new(("set-toggle", k)), v, &theme);

@@ -131,7 +131,11 @@ fn list(dir: &Path, root_dev: Option<u64>, min_size: u64, counters: &Counters, e
             counters.files.fetch_add(1, Ordering::Relaxed);
             counters.bytes.fetch_add(md.len(), Ordering::Relaxed);
             if md.len() >= min_size.max(1) {
-                let (dev, ino, nlink) = id_of(&md).unwrap_or((0, 0, 1));
+                #[cfg(windows)]
+                let id = file_id(&e.path(), &md);
+                #[cfg(not(windows))]
+                let id = id_of(&md);
+                let (dev, ino, nlink) = id.unwrap_or((0, 0, 1));
                 let mtime = md.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs() as i64).unwrap_or(0);
                 emit(Found { path: e.path().to_string_lossy().into_owned(), size: md.len(), mtime, dev, ino, nlink, clone: None });
             }
@@ -149,6 +153,43 @@ fn id_of(md: &std::fs::Metadata) -> Option<(u64, u64, u32)> {
 #[cfg(not(unix))]
 fn id_of(_: &std::fs::Metadata) -> Option<(u64, u64, u32)> {
     None
+}
+
+/// Windows: (volume serial, NTFS file index, link count) of a file, the
+/// counterparts of (device, inode, nlink). `Metadata` does not carry them
+/// on stable Rust, so the file is opened without any access (no data is
+/// read) and asked. Files that are not stored locally are not opened: that
+/// would make OneDrive and the like download them.
+#[cfg(windows)]
+fn file_id(path: &Path, md: &std::fs::Metadata) -> Option<(u64, u64, u32)> {
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{FileIdInfo, GetFileInformationByHandle, GetFileInformationByHandleEx, BY_HANDLE_FILE_INFORMATION, FILE_ID_INFO};
+    const OFFLINE: u32 = 0x1000;
+    const RECALL_ON_OPEN: u32 = 0x40000;
+    const RECALL_ON_DATA: u32 = 0x400000;
+    if md.file_attributes() & (OFFLINE | RECALL_ON_OPEN | RECALL_ON_DATA) != 0 {
+        return None;
+    }
+    // no access rights, shared with everybody: works on files in use too
+    let f = std::fs::OpenOptions::new().access_mode(0).share_mode(7).open(path).ok()?;
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    if unsafe { GetFileInformationByHandle(f.as_raw_handle() as _, &mut info) } == 0 {
+        return None;
+    }
+    let mut ino = ((info.nFileIndexHigh as u64) << 32) | info.nFileIndexLow as u64;
+    // The 64-bit index above is not unique on ReFS, whose ids have 128 bits
+    // (NTFS puts a reuse counter in them too): take those when the file
+    // system gives them, folded into 64 bits.
+    let mut wide = FILE_ID_INFO::default();
+    let ok = unsafe { GetFileInformationByHandleEx(f.as_raw_handle() as _, FileIdInfo, &mut wide as *mut _ as *mut std::ffi::c_void, std::mem::size_of::<FILE_ID_INFO>() as u32) };
+    if ok != 0 {
+        let id = wide.FileId.Identifier;
+        let (lo, hi) = (u64::from_le_bytes(id[..8].try_into().unwrap()), u64::from_le_bytes(id[8..].try_into().unwrap()));
+        ino = lo ^ hi.rotate_left(32);
+    }
+    // an id of 0 means the file system has none (some network shares)
+    (ino != 0).then_some((info.dwVolumeSerialNumber as u64, ino, info.nNumberOfLinks))
 }
 
 #[cfg(test)]
@@ -178,8 +219,9 @@ mod tests {
             assert_eq!(f.size, md.len());
             let secs = md.modified().unwrap().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
             assert_eq!(f.mtime, secs, "{}", f.path);
-            assert!(f.ino != 0 || cfg!(windows));
+            assert!(f.ino != 0);
         }
+        assert_ne!((v[0].dev, v[0].ino), (v[1].dev, v[1].ino), "two files, two identities");
         assert_eq!(counters.files.load(Ordering::Relaxed), 3);
         let _ = std::fs::remove_dir_all(&dir);
     }

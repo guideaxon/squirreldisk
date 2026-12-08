@@ -95,6 +95,42 @@ pub fn device_of(path: &Path) -> Option<u64> {
     }
 }
 
+/// Identity of the disk volume holding `path`, to tell disks apart when
+/// scheduling reads: the device on unix, the volume serial number on Windows
+/// (where `device_of` knows nothing, and must stay that way for the scanner).
+pub fn volume_of(path: &Path) -> Option<u64> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_FLAG_BACKUP_SEMANTICS};
+        // folders can only be opened with backup semantics; no access needed
+        let f = std::fs::OpenOptions::new().access_mode(0).share_mode(7).custom_flags(FILE_FLAG_BACKUP_SEMANTICS).open(path).ok()?;
+        let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+        if unsafe { GetFileInformationByHandle(f.as_raw_handle() as _, &mut info) } == 0 {
+            return None;
+        }
+        Some(info.dwVolumeSerialNumber as u64)
+    }
+    #[cfg(not(windows))]
+    {
+        device_of(path)
+    }
+}
+
+/// The volume the system starts from: where reading in parallel is fastest.
+pub fn boot_volume() -> Option<u64> {
+    #[cfg(windows)]
+    {
+        let drive = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".into());
+        volume_of(Path::new(&format!("{drive}\\")))
+    }
+    #[cfg(not(windows))]
+    {
+        volume_of(Path::new("/"))
+    }
+}
+
 /// Devices that belong to the same logical volume as `root`.
 /// On macOS the startup disk is split in a read-only System volume and a Data
 /// volume glued together with firmlinks: we treat both as one.
