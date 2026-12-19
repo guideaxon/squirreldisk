@@ -75,6 +75,8 @@ pub struct Settings {
     /// Duplicate finder: fewer parallel readers on drives other than the
     /// system one (kinder to USB and spinning disks). Off: 4 everywhere.
     pub limit_disk_readers: bool,
+    /// Stripes in the charts over what can be cleaned (see `cleanup`).
+    pub cleanup_stripes: bool,
 }
 
 impl Default for Settings {
@@ -99,6 +101,7 @@ impl Default for Settings {
             folder_menu: false,
             cli_offered: false,
             limit_disk_readers: true,
+            cleanup_stripes: true,
         }
     }
 }

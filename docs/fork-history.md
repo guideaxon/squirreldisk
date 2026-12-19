@@ -1,7 +1,7 @@
 # Fork history
 
 Changes in this fork (`guideaxon/squirreldisk`) that are not in upstream
-(`adileo/squirreldisk`). Base: upstream 2.6.1 (`d771c10`).
+(`adileo/squirreldisk`). Base: upstream 2.6.1 (`d771c10`); merged upstream/main 2.7.0 (`1f13a14`) on 2026-12-19.
 
 ## Previews of every copy in the duplicate panel (and on Windows)
 
@@ -158,3 +158,10 @@ Changes in this fork (`guideaxon/squirreldisk`) that are not in upstream
     touch it.
 - **Tests:** `i18n::tests::every_translation_parses_and_keeps_placeholders`,
   `ui::dupes::tests::swap_turns_a_kept_and_removed_pair_around`.
+
+## Upstream 2.7.0 merge
+
+- **Date:** 2026-12-19
+- Reviewed upstream/main (2.6.1..2.7.0) for security before merging: updater (signed macOS bundle check), sponsor pictures (own server only, size/frame caps), cleanup finder (finds only; `safety` still gates deletes), safety path normalisation. Nothing blocking.
+- Conflicts: `os_open` on Windows now uses upstream's `win_shell` (supersedes our `raw_arg` fix); settings toggles keep both `cleanup_stripes` and `limit_disk_readers`; `dupes::tag` keeps our `min_w` argument.
+- Still points at upstream: `GITHUB_REPO` (updater) and the sponsor server.
