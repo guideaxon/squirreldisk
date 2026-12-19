@@ -164,4 +164,17 @@ Changes in this fork (`guideaxon/squirreldisk`) that are not in upstream
 - **Date:** 2026-12-19
 - Reviewed upstream/main (2.6.1..2.7.0) for security before merging: updater (signed macOS bundle check), sponsor pictures (own server only, size/frame caps), cleanup finder (finds only; `safety` still gates deletes), safety path normalisation. Nothing blocking.
 - Conflicts: `os_open` on Windows now uses upstream's `win_shell` (supersedes our `raw_arg` fix); settings toggles keep both `cleanup_stripes` and `limit_disk_readers`; `dupes::tag` keeps our `min_w` argument.
-- Still points at upstream: `GITHUB_REPO` (updater) and the sponsor server.
+- Still points at upstream: the sponsor server (see the updater entry below for the release repo).
+
+## In-app updater follows this fork's releases
+
+- **Date:** 2026-12-19
+- **Files:** `src/main.rs` (`GITHUB_REPO`, new `AGENT_REPO`), `src/scan/remote.rs`
+- **Problem:** `GITHUB_REPO` was `adileo/squirreldisk`, so the updater checked upstream's latest release and offered upstream's build. Installing it would replace this fork with a build that lacks our changes (for example the duplicate finder work).
+- **Change:** `GITHUB_REPO` is now `guideaxon/squirreldisk`, used by the updater. The remote-agent download in `scan/remote.rs` uses the new `AGENT_REPO` (still `adileo/squirreldisk`), because this fork does not publish `squirreldisk-agent-*` assets and the agent download must keep working.
+- **Still to do before the updater can work:**
+  - The fork has no GitHub releases yet; until one exists the updater finds nothing.
+  - Releases must use a version above the running one (2.7.0 now), or the app sees no update.
+  - Release assets must keep the names the updater looks for (the workflow publishes them).
+  - On macOS, `MAC_TEAM_ID` in `src/update.rs` is upstream's Apple team, so a fork-built signed app is refused and the updater falls back to the plain executable. The fork needs its own signing identity, or it stays on the fallback.
+  - `release.yml` still has `adileo/squirreldisk` in the signing check and the AppImage zsync update string.

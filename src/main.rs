@@ -36,8 +36,11 @@ mod update;
 #[cfg(feature = "gui")]
 mod watch;
 
-/// GitHub repository used for releases, self-update and agent downloads.
-pub const GITHUB_REPO: &str = "adileo/squirreldisk";
+/// GitHub repository whose releases the in-app updater follows (this fork).
+pub const GITHUB_REPO: &str = "guideaxon/squirreldisk";
+
+/// Upstream repository: the remote agent binaries are downloaded from its releases.
+pub const AGENT_REPO: &str = "adileo/squirreldisk";
 
 fn main() {
     // Invoked by ssh as SSH_ASKPASS helper: answer the prompt and leave.

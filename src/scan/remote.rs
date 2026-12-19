@@ -146,7 +146,7 @@ pub(crate) fn prepare_ssh(host: &str, progress: &Progress) -> Result<Method, Str
             progress.set_status("Installing agent");
             let url = format!(
                 "https://github.com/{}/releases/download/v{}/squirreldisk-agent-{}",
-                crate::GITHUB_REPO,
+                crate::AGENT_REPO,
                 env!("CARGO_PKG_VERSION"),
                 target
             );
